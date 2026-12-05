@@ -1,8 +1,17 @@
-function [total_cost, cost_results] = calculate_costs(P_gimp, P_gexp, dt)
-%CALCULATE_COSTS Calculate monthly import cost, export compensation, and bill.
+function [total_cost, cost_results] = calculate_costs(P_gimp, P_gexp, dt, tariff)
+%CALCULATE_COSTS Compute grid import cost, export credit, and the daily bill.
 %
-%   The imported energy is assigned chronologically to the tariff's monthly
-%   slabs. Each timestep's slab rate is multiplied by its APDCL ToD rate.
+%   Imported energy is assigned chronologically to the tariff's monthly
+%   slabs, and each timestep's slab rate is multiplied by its ToD rate.
+%
+%   The horizon here is a single representative day (~17 kWh), so in
+%   practice all import falls in the first monthly slab and the 300 kWh /
+%   500 kWh slab boundaries are never reached. The fixed charge is
+%   pro-rated as fixed_charge/30 to express a per-day figure. A
+%   multi-day horizon is required to exercise the upper slabs.
+%
+%   An optional tariff struct may be supplied for sensitivity analysis;
+%   otherwise tariff_params() is used.
 
     if ~isequal(size(P_gimp), size(P_gexp))
         error('calculate_costs:dimensionMismatch', ...
@@ -11,18 +20,34 @@ function [total_cost, cost_results] = calculate_costs(P_gimp, P_gexp, dt)
     if ~isscalar(dt) || dt <= 0
         error('calculate_costs:invalidTimestep', 'dt must be positive.');
     end
-    tariff = tariff_params();
+    if nargin < 4
+        tariff = tariff_params();
+    end
     E_gimp_profile = P_gimp * dt;
     E_gexp_profile = P_gexp * dt;
     E_gimp = sum(E_gimp_profile);
     E_gexp = sum(E_gexp_profile);
 
-    slab_energy = allocate_monthly_slabs(E_gimp_profile, tariff.slab_limits_kWh);
-    tod_multiplier = build_tod_multiplier(numel(P_gimp), dt, tariff.tod);
+    slab_energy = allocate_monthly_slabs(E_gimp_profile, ...
+        tariff.slab_limits_kWh, tariff.slab_effective_rates);
+    tod_multiplier = get_tod_multiplier(numel(P_gimp), dt, tariff.tod);
     import_rate = slab_energy.rate .* tod_multiplier;
-    energy_cost = sum(slab_energy.cost .* tod_multiplier);
+    gross_energy_cost = sum(slab_energy.cost .* tod_multiplier);
     export_compensation = E_gexp * tariff.export_compensation_rate;
-    total_cost = energy_cost - export_compensation;
+
+    if tariff.net_metering
+        % Treat this 24-hour profile as a representative billing day:
+        % exported energy offsets imported energy before billing.
+        net_energy = max(E_gimp - E_gexp, 0);
+        net_rate = mean(tariff.slab_effective_rates(1) * tod_multiplier);
+        energy_cost = net_energy * net_rate;
+        export_compensation = 0;
+    else
+        energy_cost = gross_energy_cost;
+    end
+
+    fixed_charge_daily = tariff.fixed_charge / 30;
+    total_cost = energy_cost - export_compensation + fixed_charge_daily;
 
     cost_results = struct('E_gimp', E_gimp, 'E_gexp', E_gexp, ...
         'energy_cost', energy_cost, ...
@@ -31,11 +56,10 @@ function [total_cost, cost_results] = calculate_costs(P_gimp, P_gexp, dt)
         'slab_energy', slab_energy.energy);
 end
 
-function slab_energy = allocate_monthly_slabs(energy_profile, slab_limits)
+function slab_energy = allocate_monthly_slabs(energy_profile, slab_limits, slab_rates)
     slab_energy.energy = zeros(size(energy_profile));
     slab_energy.rate = zeros(size(energy_profile));
     slab_energy.cost = zeros(size(energy_profile));
-    slab_rates = tariff_params().slab_effective_rates;
     cumulative_energy = 0;
 
     for k = 1:numel(energy_profile)
@@ -61,11 +85,3 @@ function slab_energy = allocate_monthly_slabs(energy_profile, slab_limits)
     end
 end
 
-function tod_multiplier = build_tod_multiplier(N, dt, tod)
-    time_vec = (0:N-1) * dt;
-    tod_multiplier = tod.normal_multiplier * ones(1, N);
-    solar_hours = time_vec >= tod.solar_hours(1) & time_vec < tod.solar_hours(2);
-    peak_hours = time_vec >= tod.peak_hours(1) & time_vec < tod.peak_hours(2);
-    tod_multiplier(solar_hours) = tod.solar_multiplier;
-    tod_multiplier(peak_hours) = tod.peak_multiplier;
-end
